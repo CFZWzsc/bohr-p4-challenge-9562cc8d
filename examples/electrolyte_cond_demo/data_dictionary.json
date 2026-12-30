@@ -1,0 +1,10 @@
+{
+  "dataset": "electrolyte_readings.csv",
+  "note": "Synthetic clean-room example dataset for interface demonstration only.",
+  "fields": {
+    "formulation": {"unit": "category", "description": "Electrolyte formulation group (E1, E2, E3, or blank)"},
+    "temp_C": {"unit": "degC", "description": "Measurement temperature"},
+    "cond_mS_cm": {"unit": "mS/cm", "description": "Ionic conductivity outcome"},
+    "visc_mPa_s": {"unit": "mPa*s", "description": "Dynamic viscosity outcome"}
+  }
+}

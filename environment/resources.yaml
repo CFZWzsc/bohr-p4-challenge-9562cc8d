@@ -1,0 +1,34 @@
+skill:
+  name: metricplot-studio
+  version: "3.0.0"
+  architecture: d0005_4turn_deterministic
+runtime:
+  python: ">=3.10"
+  stdlib_required:
+    - sqlite3
+    - csv
+    - json
+    - math
+    - zipfile
+    - xml.etree.ElementTree
+  optional_packages:
+    - numpy
+    - scipy
+    - matplotlib
+    - pillow
+    - openpyxl
+  degradation:
+    no_scipy: pure_stdlib_statistical_kernel
+    no_matplotlib: pure_stdlib_svg_and_png_renderer
+    no_cjk_font: english_si_axis_label_fallback
+io_contract:
+  input_dir: /input
+  work_dir: /app/work
+  output_dir: /app/output
+  brief_md: /app/work/brief.md
+  overlay_json: /app/work/agent_overlay.json
+  primary_json: /app/output/result.json
+  repro_script: /app/output/plot_figure.py
+  max_result_bytes: 18500
+  max_brief_bytes: 4500
+  max_overlay_bytes: 2500

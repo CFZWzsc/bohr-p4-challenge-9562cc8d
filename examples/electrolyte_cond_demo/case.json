@@ -1,0 +1,19 @@
+{
+  "case_id": "demo-electrolyte-conductivity-01",
+  "title": "Electrolyte Conductivity & Viscosity Comparison (Synthetic Demo)",
+  "output_contract": {
+    "case_id": "string",
+    "status": {
+      "type": "string",
+      "enum": ["success", "partial", "insufficient_input"]
+    },
+    "figures": "array",
+    "reproducible_script": {"type": "path"},
+    "plotted_summary": {"type": "path"},
+    "chart_spec": {"type": "path"},
+    "data_check": {"type": "path"},
+    "report": {"type": "path"},
+    "sources": "array",
+    "uncertainties": "array"
+  }
+}
