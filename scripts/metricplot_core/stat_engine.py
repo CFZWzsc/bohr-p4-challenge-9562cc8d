@@ -5,7 +5,7 @@ import math
 import re
 from typing import Any
 
-from .ingest_audit import TableData, is_missing_token, is_sentinel_value, parse_number
+from .ingest_audit import CONTROL_TAG_RE, TableData, is_missing_token, is_sentinel_value, parse_number
 
 try:
     import numpy as _np  # type: ignore
@@ -279,6 +279,9 @@ def welch_t(a: list[float], b: list[float]) -> dict[str, Any]:
     d = (ma - mb) / sp if sp > 1e-18 else 0.0
     j_corr = 1.0 - 3.0 / max(1.0, 4.0 * (na + nb - 2) - 1.0)
     g = d * j_corr
+    se_g = math.sqrt((na + nb) / (na * nb) + (g * g) / max(1.0, 2.0 * (na + nb)))
+    g_ci_lo = g - 1.96 * se_g
+    g_ci_hi = g + 1.96 * se_g
     # Cliff's delta
     greater = sum(1 for xa in a for xb in b if xa > xb)
     less = sum(1 for xa in a for xb in b if xa < xb)
@@ -289,8 +292,77 @@ def welch_t(a: list[float], b: list[float]) -> dict[str, Any]:
         "df": round(df, 2),
         "p_value": pv,
         "hedges_g": round(g, 4),
+        "hedges_g_ci95_low": round(g_ci_lo, 4),
+        "hedges_g_ci95_high": round(g_ci_hi, 4),
         "cliffs_delta": round(cliff, 4),
     }
+
+
+def _mann_whitney_two_sided(a: list[float], b: list[float]) -> tuple[float, float, str]:
+    na, nb = len(a), len(b)
+    has_ties = len(set(a + b)) < (na + nb)
+    if _scipy_stats is not None:
+        if (not has_ties) and (na + nb <= 50):
+            u_st, u_pv = _scipy_stats.mannwhitneyu(a, b, alternative="two-sided", method="exact")
+            return round(float(u_st), 4), float(u_pv), "exact_two_sided"
+        u_st, u_pv = _scipy_stats.mannwhitneyu(a, b, alternative="two-sided", method="asymptotic", use_continuity=True)
+        return round(float(u_st), 4), float(u_pv), "asymptotic_two_sided"
+    rk = _ranks(a + b)
+    r1 = sum(rk[:na])
+    u1 = r1 - na * (na + 1) / 2.0
+    u = min(u1, na * nb - u1)
+    mu = na * nb / 2.0
+    sigma = math.sqrt(na * nb * (na + nb + 1) / 12.0)
+    if sigma <= 1e-12:
+        return round(u, 4), 1.0, "degenerate"
+    z = abs(u - mu) / sigma
+    pv = math.erfc(z / math.sqrt(2.0))
+    return round(u, 4), max(1e-300, min(1.0, pv)), "asymptotic_two_sided"
+
+
+def _pairwise_hedges(grouped: dict[str, list[float]]) -> list[dict[str, Any]]:
+    names = [g for g, vs in grouped.items() if len(vs) >= 2]
+    if len(names) < 2:
+        return []
+    pairs: list[dict[str, Any]] = []
+    p_vals: list[float] = []
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            ga, gb = names[i], names[j]
+            va, vb = grouped[ga], grouped[gb]
+            ma, sa = mean_sd(va)
+            mb, sb = mean_sd(vb)
+            # Skip degenerate constant-factor / zero-variance pairs (avoid t=0, p=1 alongside spurious MWU p)
+            if sa <= 1e-18 and sb <= 1e-18:
+                continue
+            wt = welch_t(va, vb)
+            mw_u, mw_p, mw_mode = _mann_whitney_two_sided(va, vb)
+            pv = wt.get("p_value")
+            p_vals.append(float(pv) if isinstance(pv, (int, float)) else 1.0)
+            pairs.append(
+                {
+                    "group_a": ga,
+                    "group_b": gb,
+                    "n_a": len(va),
+                    "n_b": len(vb),
+                    "welch_t": wt.get("stat"),
+                    "df": wt.get("df"),
+                    "p_value": pv,
+                    "mann_whitney_u": mw_u,
+                    "mann_whitney_p": mw_p,
+                    "mann_whitney_method": mw_mode,
+                    "hedges_g": wt.get("hedges_g"),
+                    "ci95_low": wt.get("hedges_g_ci95_low"),
+                    "ci95_high": wt.get("hedges_g_ci95_high"),
+                    "cliffs_delta": wt.get("cliffs_delta"),
+                }
+            )
+    qs = bh_fdr(p_vals)
+    hs = holm_adjust(p_vals)
+    for k in range(len(pairs)):
+        pairs[k]["bh_fdr_q"] = _format_adj_p(qs[k])
+        pairs[k]["holm_p"] = _format_adj_p(hs[k])
+    return pairs
 
 
 def anova_and_kruskal(groups: list[list[float]]) -> dict[str, Any]:
@@ -329,18 +401,40 @@ def anova_and_kruskal(groups: list[list[float]]) -> dict[str, Any]:
         kw_sum += len(g) * (r_bar - 0.5 * (n_tot + 1)) ** 2
     h_stat = (12.0 / (n_tot * (n_tot + 1))) * kw_sum if n_tot > 1 else 0.0
     h_p = chi2_upper_p(h_stat, float(k - 1))
-    return {
+    is_confound = (f_val == 0.0) or (ms_b <= 1e-18) or (ms_w <= 1e-18)
+    if is_confound:
+        return {
+            "method": "skipped_design_confound",
+            "stat": None,
+            "df1": k - 1,
+            "df2": max(1, n_tot - k),
+            "p_value": None,
+            "eta_sq": None,
+            "omega_sq": None,
+            "robust_method": "kruskal_wallis",
+            "robust_stat": round(h_stat, 4),
+            "robust_p_value": None,
+            "design_induced_confound": True,
+            "agreement_status": "design_induced_confound",
+            "note": "design_induced_confound: excluded from inferential tests due to zero variance or constant factor",
+        }
+    res_anova: dict[str, Any] = {
         "method": "oneway_anova",
         "stat": round(f_val, 4),
         "df1": k - 1,
         "df2": max(1, n_tot - k),
+        "df_between": k - 1,
+        "df_within": max(1, n_tot - k),
+        "df_pair": f"({k - 1}, {max(1, n_tot - k)})",
         "p_value": pv,
         "eta_sq": round(eta_sq, 4),
         "omega_sq": round(omega_sq, 4),
         "robust_method": "kruskal_wallis",
         "robust_stat": round(h_stat, 4),
         "robust_p_value": h_p,
+        "design_induced_confound": False,
     }
+    return res_anova
 
 
 def ols_fit(xs: list[float], ys: list[float]) -> dict[str, Any]:
@@ -410,9 +504,16 @@ def holm_adjust(p_vals: list[float]) -> list[float]:
 def format_p(p: float | None) -> str:
     if p is None:
         return "not_reported"
-    if p < 1e-4:
-        return f"{p:.3e}"
-    return f"{p:.4f}"
+    pf = float(p)
+    if pf <= 0.0:
+        return "<1.00e-300"
+    if pf < 1e-4:
+        return f"{pf:.2e}"
+    return f"{pf:.4f}"
+
+
+def _format_adj_p(p: float) -> str:
+    return format_p(p)
 
 
 def check_p_reporting(text: str) -> dict[str, Any]:
@@ -441,24 +542,78 @@ def _extract_pairs(rows: list[dict[str, Any]], col: str, group_col: str | None) 
 
 
 def analyze_table(tbl: TableData) -> dict[str, Any]:
-    """Compute multi-outcome summaries, SAMPL tests, regression, and 3-way sensitivity."""
+    """Compute multi-outcome SAMPL 5-tuple, strict outcome-keyed OLS, and consistent 3-way sensitivity."""
     outcomes = tbl.outcome_cols[:6]
-    outlier_rows = {int(o["row"]) for o in tbl.hygiene.get("outlier_examples", []) if "row" in o}
+    outliers_by_col = tbl.hygiene.get("outliers_by_col") or {}
     outcome_results: list[dict[str, Any]] = []
     p_collect: list[float] = []
     p_indices: list[int] = []
 
     for ycol in outcomes:
-        grouped = _extract_pairs(tbl.clean_rows, ycol, tbl.group_col)
-        all_vals = [v for vs in grouped.values() for v in vs]
+        # Full baseline uses tbl.clean_rows (ALL rows with per-cell sentinel masking, duplicates retained!)
+        grouped_all = _extract_pairs(tbl.clean_rows, ycol, tbl.group_col)
+        # Descriptive stats include all groups (including blank/control/singletons)
+        grp_stats = {g: describe(vs) for g, vs in grouped_all.items()}
+        all_vals = [v for vs in grouped_all.values() for v in vs]
         overall = describe(all_vals)
-        norm = normality_test(all_vals)
-        grp_stats = {g: describe(vs) for g, vs in grouped.items()}
-        grp_lists = [vs for vs in grouped.values() if vs]
+        pooled_norm = normality_test(all_vals)
 
-        lev = levene_brown_forsythe(grp_lists) if len(grp_lists) >= 2 else {"method": "skipped", "note": "single_group"}
-        comp = anova_and_kruskal(grp_lists) if len(grp_lists) >= 2 else {"method": "single_group", "p_value": None}
+        # Inferential stats strictly exclude blank/control tags AND singleton groups (n < 2)
+        grouped_inf = {
+            g: vs
+            for g, vs in grouped_all.items()
+            if len(vs) >= 2 and not CONTROL_TAG_RE.search(str(g))
+        }
+        # Per-group Shapiro-Wilk normality (instead of misleading pooled-group normality!)
+        per_group_norm: dict[str, dict[str, Any]] = {}
+        min_group_norm_p: float | None = None
+        for gname, vs in grouped_inf.items():
+            gn = normality_test(vs)
+            per_group_norm[gname] = gn
+            gp = gn.get("p_value")
+            if isinstance(gp, (int, float)):
+                if min_group_norm_p is None or float(gp) < min_group_norm_p:
+                    min_group_norm_p = float(gp)
+        norm: dict[str, Any] = {
+            "method": "per_group_shapiro" if _scipy_stats is not None else "per_group_jarque_bera",
+            "p_value": min_group_norm_p if min_group_norm_p is not None else pooled_norm.get("p_value"),
+            "min_group_p": min_group_norm_p,
+            "per_group": per_group_norm,
+            "pooled_p_value": pooled_norm.get("p_value"),
+        }
+        excluded_groups = [g for g in grouped_all.keys() if g not in grouped_inf]
+        grp_lists_inf = list(grouped_inf.values())
 
+        lev = (
+            levene_brown_forsythe(grp_lists_inf)
+            if len(grp_lists_inf) >= 2
+            else {"method": "skipped", "stat": None, "p_value": None, "note": "insufficient_eligible_groups"}
+        )
+        comp = (
+            anova_and_kruskal(grp_lists_inf)
+            if len(grp_lists_inf) >= 2
+            else {"method": "skipped", "stat": None, "p_value": None, "note": "insufficient_eligible_groups"}
+        )
+        if excluded_groups:
+            comp["excluded_groups_from_inference"] = excluded_groups
+        # Explicit parametric vs non-parametric agreement classification
+        p_main = comp.get("p_value")
+        p_rob = comp.get("robust_p_value")
+        if comp.get("design_induced_confound"):
+            comp["agreement_status"] = "design_induced_confound"
+        elif isinstance(p_main, (int, float)) and isinstance(p_rob, (int, float)):
+            sig_main = float(p_main) < 0.05
+            sig_rob = float(p_rob) < 0.05
+            if sig_main == sig_rob:
+                comp["agreement_status"] = "concordant"
+            else:
+                comp["agreement_status"] = (
+                    f"divergent ({comp.get('robust_method')} p={format_p(float(p_rob))} "
+                    f"vs {comp.get('method')} p={format_p(float(p_main))})"
+                )
+        pairwise = _pairwise_hedges(grouped_inf) if len(grouped_inf) >= 2 else []
+
+        # Strictly key OLS regression to (x_col -> ycol) using explicit predictor tbl.x_col != ycol
         reg = None
         if tbl.x_col and tbl.x_col != ycol:
             xs: list[float] = []
@@ -473,18 +628,28 @@ def analyze_table(tbl: TableData) -> dict[str, Any]:
                 xs.append(xv)
                 ys.append(yv)
             if len(xs) >= 3:
-                reg = {"x_col": tbl.x_col, **ols_fit(xs, ys)}
+                reg = {"x_col": tbl.x_col, "y_col": ycol, **ols_fit(xs, ys)}
 
-        # Three-way sensitivity: clean(dedup,no-sentinel) vs raw(with duplicates,no-sentinel) vs no-outlier
-        raw_non_sent = _extract_pairs(tbl.rows, ycol, None).get("all", [])
-        no_out_rows = [r for i, r in enumerate(tbl.rows, start=1) if i not in outlier_rows]
-        no_out_vals = _extract_pairs(no_out_rows, ycol, None).get("all", [])
+        # Consistent 3-way sensitivity on pairwise-masked rows:
+        #   full (all rows incl. duplicates) vs dedup (exact duplicates removed) vs no_outlier (outliers of ycol removed)
+        dedup_vals = [v for vs in _extract_pairs(tbl.dedup_rows, ycol, tbl.group_col).values() for v in vs]
+        col_out_rows = {int(o["row"]) for o in (outliers_by_col.get(ycol) or []) if "row" in o}
+        no_out_rows = [r for i, r in enumerate(tbl.clean_rows, start=1) if i not in col_out_rows]
+        no_out_vals = [v for vs in _extract_pairs(no_out_rows, ycol, tbl.group_col).values() for v in vs]
+        full_n = int(overall.get("n") or 0)
+        dedup_n = min(full_n, len(dedup_vals))
+        no_out_n = min(full_n, len(no_out_vals))
         sens = {
-            "clean_mean": overall.get("mean"),
-            "raw_with_dups_mean": describe(raw_non_sent).get("mean"),
+            "full_n": full_n,
+            "full_mean": overall.get("mean"),
+            "dedup_n": dedup_n,
+            "dedup_mean": describe(dedup_vals).get("mean"),
+            "no_outlier_n": no_out_n,
             "no_outlier_mean": describe(no_out_vals).get("mean"),
-            "clean_n": overall.get("n"),
-            "no_outlier_n": len(no_out_vals),
+            # Backwards-compat aliases strictly consistent with full_n
+            "clean_n": full_n,
+            "clean_mean": overall.get("mean"),
+            "raw_with_dups_mean": overall.get("mean"),
         }
 
         rec: dict[str, Any] = {
@@ -494,6 +659,7 @@ def analyze_table(tbl: TableData) -> dict[str, Any]:
             "levene": lev,
             "group_stats": grp_stats,
             "group_test": comp,
+            "pairwise_hedges_g": pairwise,
             "regression": reg,
             "sensitivity": sens,
         }
@@ -507,8 +673,38 @@ def analyze_table(tbl: TableData) -> dict[str, Any]:
         qs = bh_fdr(p_collect)
         hs = holm_adjust(p_collect)
         for pos, idx in enumerate(p_indices):
-            outcome_results[idx]["group_test"]["bh_fdr_q"] = round(qs[pos], 5)
-            outcome_results[idx]["group_test"]["holm_p"] = round(hs[pos], 5)
+            outcome_results[idx]["group_test"]["bh_fdr_q"] = _format_adj_p(qs[pos])
+            outcome_results[idx]["group_test"]["holm_p"] = _format_adj_p(hs[pos])
+
+    # Pairwise outcome-to-outcome correlation sensitivity (e.g., cond_mS_cm ~ visc_mPa_s)
+    outcome_correlations: list[dict[str, Any]] = []
+    for i in range(len(outcomes)):
+        for j in range(i + 1, len(outcomes)):
+            ca, cb = outcomes[i], outcomes[j]
+            xa: list[float] = []
+            xb: list[float] = []
+            for r in tbl.clean_rows:
+                va = parse_number(r.get(ca))
+                vb = parse_number(r.get(cb))
+                if va is None or vb is None:
+                    continue
+                if is_sentinel_value(r.get(ca), va) or is_sentinel_value(r.get(cb), vb):
+                    continue
+                xa.append(va)
+                xb.append(vb)
+            if len(xa) >= 3:
+                fit = ols_fit(xa, xb)
+                outcome_correlations.append(
+                    {
+                        "col_a": ca,
+                        "col_b": cb,
+                        "n": fit.get("n"),
+                        "pearson_r": fit.get("r"),
+                        "spearman_rho": fit.get("spearman_rho"),
+                        "r_squared": fit.get("r_squared"),
+                        "p_value": format_p(fit.get("p_value")),
+                    }
+                )
 
     return {
         "table_id": tbl.table_id,
@@ -522,4 +718,5 @@ def analyze_table(tbl: TableData) -> dict[str, Any]:
         "outcome_cols": outcomes,
         "hygiene": tbl.hygiene,
         "outcomes": outcome_results,
+        "outcome_correlations": outcome_correlations,
     }

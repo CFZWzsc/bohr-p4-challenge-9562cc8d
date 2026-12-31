@@ -22,7 +22,11 @@ SENTINEL_NUMS = {-999.0, -9999.0, -99999.0, 9999.0, 99999.0, -999.9, 999.9}
 CONTROL_TAG_RE = re.compile(r"\b(?:blank|dark|zero[_\s-]*ref|neg[_\s-]*ctrl|control[_\s-]*blank)\b", re.I)
 ID_COL_RE = re.compile(r"(?:^(?:id|index|idx|unnamed:\s*0)$|_id$)", re.I)
 OUTCOME_HINT_RE = re.compile(
-    r"(?:flux|lmh|strength|mpa|cond|ms_cm|yield|activity|modulus|length|petal|sepal|rate|conc|score|temp|response|value|target)",
+    r"(?:flux|lmh|strength|mpa|cond|ms_cm|yield|activity|modulus|length|petal|sepal|rate|score|response|value|target|visc|rejection|pct)",
+    re.I,
+)
+PREDICTOR_HINT_RE = re.compile(
+    r"(?:^|_)(?:temp|temperature|time|day|hour|min|sec|pressure|dose|conc|concentration|year|cement|age|speed|flow)(?:$|_)",
     re.I,
 )
 DEFAULT_CONTRACT_KEYS = [
@@ -308,7 +312,7 @@ def audit_table(tbl: TableData) -> None:
         if row_is_ctrl or row_has_true_zero:
             zero_ctrl_rows.append(ridx)
 
-    # Identify numeric, outcome, group, and continuous x columns
+    # Identify numeric, outcome, group, and continuous predictor (x) columns
     numeric_cols: list[str] = []
     cat_cols: list[str] = []
     for c in cols:
@@ -321,56 +325,66 @@ def audit_table(tbl: TableData) -> None:
             if 2 <= n_u <= 15:
                 cat_cols.append(c)
 
-    outcome_cols = [c for c in numeric_cols if OUTCOME_HINT_RE.search(c)]
+    predictor_candidates = [c for c in numeric_cols if PREDICTOR_HINT_RE.search(c)]
+    outcome_cols = [c for c in numeric_cols if OUTCOME_HINT_RE.search(c) and c not in predictor_candidates]
     if not outcome_cols:
-        outcome_cols = list(numeric_cols)
-    else:
-        for c in numeric_cols:
-            if c not in outcome_cols:
-                outcome_cols.append(c)
+        outcome_cols = [c for c in numeric_cols if OUTCOME_HINT_RE.search(c)] or list(numeric_cols)
+    for c in numeric_cols:
+        if c not in outcome_cols and c not in predictor_candidates:
+            outcome_cols.append(c)
 
     tbl.numeric_cols = numeric_cols
     tbl.outcome_cols = outcome_cols
     tbl.group_col = cat_cols[0] if cat_cols else None
     tbl.x_col = None
-    if len(numeric_cols) >= 2:
+    if predictor_candidates:
+        tbl.x_col = predictor_candidates[0]
+    elif len(numeric_cols) >= 2:
         y0 = outcome_cols[0]
         others = [c for c in numeric_cols if c != y0]
         tbl.x_col = others[0] if others else None
 
-    # Clean rows exclude sentinel rows for numeric modeling; retain full row copy for transparency
+    # Pairwise (column-wise) sentinel cleaning: NEVER delete an entire row because one cell is sentinel!
+    # Keep ALL rows (including exact duplicates) in tbl.clean_rows for the full baseline.
+    # De-duplicate ONLY in tbl.dedup_rows (for sensitivity analysis).
+    sentinel_cell_keys = {(item["row"], item["col"]) for item in sentinel_cells}
     sentinel_row_set = {item["row"] for item in sentinel_cells}
-    tbl.clean_rows = [r for i, r in enumerate(dedup_rows, start=1) if i not in sentinel_row_set]
-    # Recompute clean_rows against original row index cleanly
-    clean_rows_exact: list[dict[str, Any]] = []
+
+    def _mask_sentinel_row(ridx: int, r: dict[str, Any]) -> dict[str, Any]:
+        masked = dict(r)
+        for c in cols:
+            if (ridx, c) in sentinel_cell_keys:
+                masked[c] = ""
+        return masked
+
+    clean_full: list[dict[str, Any]] = []
+    dedup_masked: list[dict[str, Any]] = []
     seen_exact: set[tuple[str, ...]] = set()
     for ridx, r in enumerate(rows, start=1):
+        mr = _mask_sentinel_row(ridx, r)
+        clean_full.append(mr)
         sig = tuple("" if r.get(c) is None else str(r.get(c)).strip() for c in cols)
-        if sig in seen_exact:
-            continue
-        seen_exact.add(sig)
-        if ridx in sentinel_row_set:
-            continue
-        clean_rows_exact.append(r)
-    tbl.clean_rows = clean_rows_exact
-    tbl.dedup_rows = dedup_rows
+        if sig not in seen_exact:
+            seen_exact.add(sig)
+            dedup_masked.append(mr)
+    tbl.clean_rows = clean_full
+    tbl.dedup_rows = dedup_masked
 
-    # Within-group (or global) Tukey IQR & MAD outlier detection AFTER sentinel removal
+    # Within-group (or global) Tukey IQR & MAD outlier detection per numeric column AFTER per-cell sentinel masking
     outliers: list[dict[str, Any]] = []
-    primary_y = outcome_cols[0] if outcome_cols else None
-    if primary_y:
+    outliers_by_col: dict[str, list[dict[str, Any]]] = {}
+    for target_col in numeric_cols:
         grouped: dict[str, list[tuple[int, float]]] = {}
-        for ridx, r in enumerate(rows, start=1):
-            if ridx in sentinel_row_set:
-                continue
-            rv = r.get(primary_y)
+        for ridx, mr in enumerate(clean_full, start=1):
+            rv = mr.get(target_col)
             nv = parse_number(rv)
             if nv is None or is_sentinel_value(rv, nv):
                 continue
-            g = str(r.get(tbl.group_col, "all")).strip() if tbl.group_col else "all"
+            g = str(mr.get(tbl.group_col, "all")).strip() if tbl.group_col else "all"
             if is_missing_token(g):
                 g = "unlabeled"
             grouped.setdefault(g, []).append((ridx, nv))
+        col_outs: list[dict[str, Any]] = []
         for g, pairs in grouped.items():
             vals = sorted(v for _, v in pairs)
             if len(vals) < 4:
@@ -388,18 +402,22 @@ def audit_table(tbl: TableData) -> None:
                 mod_z = (0.6745 * (v - med) / mad) if mad > 0 else 0.0
                 mad_hit = mad > 0 and abs(mod_z) > 3.5
                 if tukey_hit or mad_hit:
-                    outliers.append(
-                        {
-                            "row": ridx,
-                            "group": g,
-                            "col": primary_y,
-                            "value": v,
-                            "tukey_iqr": tukey_hit,
-                            "modified_z": round(mod_z, 3),
-                        }
-                    )
+                    rec = {
+                        "row": ridx,
+                        "group": g,
+                        "col": target_col,
+                        "value": v,
+                        "tukey_iqr": tukey_hit,
+                        "modified_z": round(mod_z, 3),
+                    }
+                    col_outs.append(rec)
+                    if target_col == (outcome_cols[0] if outcome_cols else target_col):
+                        outliers.append(rec)
+        if col_outs:
+            outliers_by_col[target_col] = col_outs
 
     tbl.hygiene = {
+        "cleaning_mode": "pairwise_column_wise",
         "missing_count": len(missing_cells),
         "missing_examples": missing_cells[:5],
         "below_lod_count": len(lod_cells),
@@ -413,6 +431,7 @@ def audit_table(tbl: TableData) -> None:
         "exact_duplicate_examples": exact_dup_rows[:5],
         "outlier_count": len(outliers),
         "outlier_examples": outliers[:8],
+        "outliers_by_col": outliers_by_col,
     }
 
 
@@ -546,7 +565,36 @@ def ingest_input_dir(input_dir: Path, case_file: Path | None = None) -> IntakeBu
                 quotes.append({"source_id": fp.name, "locator": f"/input/{fp.name}#L1", "quote": first_line[:180]})
         elif "dictionary" in name_lo and ext == ".json":
             try:
-                dictionary = json.loads(fp.read_text(encoding="utf-8-sig", errors="replace"))
+                raw_dict_text = fp.read_text(encoding="utf-8-sig", errors="replace")
+                dictionary = json.loads(raw_dict_text)
+                if isinstance(dictionary, dict):
+                    fields_src = dictionary.get("fields") or dictionary.get("columns") or {}
+                    if isinstance(fields_src, dict):
+                        for k_f, v_f in list(fields_src.items())[:8]:
+                            if isinstance(v_f, dict):
+                                u = v_f.get("unit", "")
+                                d = v_f.get("description", "")
+                                snippet = f"{k_f} ({u}): {d}".strip(": ")
+                                quotes.append(
+                                    {
+                                        "source_id": fp.name,
+                                        "locator": f"/input/{fp.name}#{k_f}",
+                                        "quote": snippet[:180],
+                                    }
+                                )
+                    elif isinstance(fields_src, list):
+                        for item in fields_src[:8]:
+                            if isinstance(item, dict) and item.get("name"):
+                                k_f = str(item["name"])
+                                u = item.get("unit", "")
+                                d = item.get("description", "")
+                                quotes.append(
+                                    {
+                                        "source_id": fp.name,
+                                        "locator": f"/input/{fp.name}#{k_f}",
+                                        "quote": f"{k_f} ({u}): {d}".strip(": ")[:180],
+                                    }
+                                )
             except (ValueError, OSError) as exc:
                 partial_errors.append(f"Failed to parse dictionary {fp.name}: {exc}")
         elif ext in (".sqlite", ".sqlite3", ".db"):
